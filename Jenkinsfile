@@ -1,35 +1,48 @@
 // ═════════════════════════════════════════════════════════════════════════════
-//  RuoYi-Cloud CI/CD 流水线（优化版）
+//  RuoYi-Cloud CI/CD 流水线（支持按服务模块构建）
 //  链路：拉代码 → Maven 构建 → 复制产物 → 构建推送镜像 → K8s 滚动更新
 // ═════════════════════════════════════════════════════════════════════════════
 
-// ── 服务清单：构建与部署【共用一份】，避免两个列表漂移 ──────────────────────
-//    container 必须与 Deployment 里 containers[0].name 完全一致，
-//    可用这条命令核对：
-//      kubectl -n ruoyi-cloud get deploy -o jsonpath='{range .items[*]}{.metadata.name}{" -> "}{.spec.template.spec.containers[0].name}{"\n"}{end}'
+// ── 服务清单 ────────────────────────────────────────────────────────────────
+//  jarCheck: 该服务是否有 jar 产物需要校验（ruoyi-nginx 是前端，无 jar）
 def SERVICES = [
-    [name: 'ruoyi-gateway', ctx: 'ruoyi/gateway',        deploy: 'ruoyi-gateway',         container: 'ruoyi-gateway'],
-    [name: 'ruoyi-auth',    ctx: 'ruoyi/auth',           deploy: 'ruoyi-auth',            container: 'ruoyi-auth'],
-    [name: 'ruoyi-system',  ctx: 'ruoyi/modules/system', deploy: 'ruoyi-modules-system',  container: 'ruoyi-modules-system'],
-    [name: 'ruoyi-nginx',   ctx: 'ruoyi-ui',             deploy: 'ruoyi-nginx',           container: 'ruoyi-nginx'],
+    [name: 'ruoyi-gateway', ctx: 'ruoyi/gateway',        deploy: 'ruoyi-gateway',        container: 'ruoyi-gateway',        jarCheck: true],
+    [name: 'ruoyi-auth',    ctx: 'ruoyi/auth',           deploy: 'ruoyi-auth',           container: 'ruoyi-auth',           jarCheck: true],
+    [name: 'ruoyi-system',  ctx: 'ruoyi/modules/system', deploy: 'ruoyi-modules-system', container: 'ruoyi-modules-system', jarCheck: true],
+    [name: 'ruoyi-nginx',   ctx: 'ruoyi-ui',             deploy: 'ruoyi-nginx',          container: 'ruoyi-nginx',          jarCheck: false],
 ]
+
+// ── 按 BUILD_SERVICE 过滤出本次要处理的服务 ─────────────────────────────────
+def pickServices(all, choice) {
+    if (!choice || choice == 'ALL') return all
+    def list = all.findAll { it.name == choice }
+    if (list.isEmpty()) {
+        throw new RuntimeException("未匹配到服务: ${choice}。可选: ALL / " +
+            all.collect { it.name }.join(' / '))
+    }
+    return list
+}
 
 pipeline {
     agent any
 
     options {
-        timestamps()                 // 日志带时间戳，排查耗时方便
-        skipDefaultCheckout(true)    // 用下面的显式 checkout 控制克隆参数
-        disableConcurrentBuilds()    // ★ 防并发：避免两个构建互踩
+        timestamps()
+        skipDefaultCheckout(true)
+        disableConcurrentBuilds()
         timeout(time: 60, unit: 'MINUTES')
         buildDiscarder(logRotator(numToKeepStr: '20'))
     }
 
     parameters {
-        // ★ 换成你的真实仓库地址（必须 SSH，HTTPS 在这套网络不通）
         string(name: 'GIT_URL',        defaultValue: 'git@github.com:hugo11032/ruoyi-cloud.git')
         string(name: 'GIT_BRANCH',     defaultValue: '*/master')
         string(name: 'GIT_CRED',       defaultValue: 'github-pvt')
+
+        // ★ 新增：选择要构建的服务模块
+        choice(name: 'BUILD_SERVICE',
+            choices: ['ALL', 'ruoyi-gateway', 'ruoyi-auth', 'ruoyi-system', 'ruoyi-nginx'],
+            description: '选择要构建/部署的服务模块（ALL=全部）。多选需改用 string 参数 + 逗号分隔。')
 
         string(name: 'HARBOR_URL',     defaultValue: '192.168.203.120:80')
         string(name: 'HARBOR_PROJECT', defaultValue: 'ruoyi-cloud')
@@ -55,8 +68,6 @@ pipeline {
                         credentialsId: "${params.GIT_CRED}"
                     ]],
                     extensions: [
-                        // ★ 浅克隆 + 放宽超时。这套网络拉 GitHub 只有 40~80KB/s，
-                        //   不设会撞上 git-client 默认的 600 秒克隆超时
                         [$class: 'CloneOption', shallow: true, depth: 1, noTags: true, timeout: 30],
                         [$class: 'CleanCheckout']
                     ]
@@ -69,8 +80,6 @@ pipeline {
                 script {
                     def sha   = sh(script: 'git rev-parse --short=7 HEAD', returnStdout: true).trim()
                     def dirty = sh(script: 'git status --porcelain | head -1 || true', returnStdout: true).trim()
-                    // ★ tag = <commit短SHA>[-dirty]-<构建号>
-                    //   每次唯一，才能让 kubectl set image 真正触发滚动更新
                     env.IMAGE_TAG = sha + (dirty ? '-dirty' : '') + '-' + env.BUILD_NUMBER
                     echo "本次镜像 tag: ${env.IMAGE_TAG}"
                 }
@@ -79,9 +88,8 @@ pipeline {
 
         stage('Maven 构建') {
             steps {
-                // -B                  批处理模式，日志更干净
-                // -Ddocker.skip=true  若 POM 里有 fabric8 docker-maven-plugin
-                //                     且指向不存在的远程 daemon，必须加这个
+                // 仍构建全部模块：RuoYi-Cloud 模块间有依赖（auth → api-system 等），
+                // 跳过容易踩依赖坑。如确实要省时间，可改用 -pl/-am 并自行验证依赖闭包。
                 sh "${MVN} -B -DskipTests -Ddocker.skip=true clean package"
             }
         }
@@ -89,20 +97,24 @@ pipeline {
         stage('复制产物到 Docker 目录') {
             steps {
                 dir('docker') {
-                    sh '''
-                        set -e
-                        bash copy.sh
+                    script {
+                        def targets = pickServices(SERVICES, params.BUILD_SERVICE)
+                        echo "本次目标服务: " + targets.collect { it.name }.join(', ')
+
+                        sh 'bash copy.sh'
                         echo "=== 校验关键产物 ==="
-                        for f in ruoyi/gateway/jar/*.jar \
-                                 ruoyi/auth/jar/*.jar \
-                                 ruoyi/modules/system/jar/*.jar; do
-                            if [ ! -f "$f" ]; then
-                                echo "❌ 缺少产物: $f"
-                                exit 1
-                            fi
-                            ls -l "$f"
-                        done
-                    '''
+                        for (svc in targets) {
+                            if (!svc.jarCheck) {
+                                echo "跳过 jar 校验（非 jar 服务）: ${svc.name}"
+                                continue
+                            }
+                            sh """
+                                set -e
+                                echo "── 校验 ${svc.name} ──"
+                                ls -l ${svc.ctx}/jar/*.jar
+                            """
+                        }
+                    }
                 }
             }
         }
@@ -116,11 +128,11 @@ pipeline {
                     dir('docker') {
                         sh '''
                             set -e
-                            # ★ --password-stdin：密码不进命令行，也就不会出现在 ps / 日志
                             echo "$HARBOR_PASS" | docker login "$HARBOR_URL" -u "$HARBOR_USER" --password-stdin
                         '''
                         script {
-                            for (svc in SERVICES) {
+                            def targets = pickServices(SERVICES, params.BUILD_SERVICE)
+                            for (svc in targets) {
                                 def image  = "${params.HARBOR_URL}/${params.HARBOR_PROJECT}/${svc.name}:${env.IMAGE_TAG}"
                                 def latest = "${params.HARBOR_URL}/${params.HARBOR_PROJECT}/${svc.name}:latest"
                                 echo "── 构建 ${svc.name} ──"
@@ -144,9 +156,10 @@ pipeline {
             when { expression { return params.DO_DEPLOY } }
             steps {
                 script {
+                    def targets = pickServices(SERVICES, params.BUILD_SERVICE)
                     def updated = []
                     try {
-                        for (svc in SERVICES) {
+                        for (svc in targets) {
                             def image = "${params.HARBOR_URL}/${params.HARBOR_PROJECT}/${svc.name}:${env.IMAGE_TAG}"
                             echo "── 更新 ${svc.deploy} ──"
 
@@ -156,15 +169,13 @@ pipeline {
                                 kubectl -n ${params.KUBE_NAMESPACE} get deployment ${svc.deploy} \\
                                   -o jsonpath='{.spec.template.spec.containers[0].image}'; echo
                             """
-
-                            // ★ 用 set image（tag 唯一 → 一定触发滚动），不用 rollout restart
                             sh """
                                 set -e
                                 kubectl -n ${params.KUBE_NAMESPACE} set image \\
                                   deployment/${svc.deploy} \\
                                   ${svc.container}=${image}
                             """
-                            updated << svc.deploy      // 记下来：万一后面失败要回滚它
+                            updated << svc.deploy
 
                             sh """
                                 set -e
@@ -184,7 +195,6 @@ pipeline {
     post {
         failure {
             script {
-                // 只回滚【确实被 set image 改过】的，不误伤其它服务
                 if (params.DO_DEPLOY && env.UPDATED_DEPLOYS) {
                     echo "⚠️ 发布失败，回滚: ${env.UPDATED_DEPLOYS}"
                     for (d in env.UPDATED_DEPLOYS.split(',')) {
@@ -196,8 +206,6 @@ pipeline {
             }
         }
         always {
-            // ★ 不要写 node('built-in'){...}：agent any 已占用一个 executor，
-            //   在 post 里再申请节点可能造成 executor 死锁
             sh 'docker logout "$HARBOR_URL" 2>/dev/null || true'
             sh 'docker image prune -f || true'
         }
