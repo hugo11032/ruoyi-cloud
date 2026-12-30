@@ -27,7 +27,7 @@ pipeline {
 
     parameters {
         // ★ 换成你的真实仓库地址（必须 SSH，HTTPS 在这套网络不通）
-        string(name: 'GIT_URL',        defaultValue: 'git@github.com/moyu-777/ruoyi-cloud.git')
+        string(name: 'GIT_URL',        defaultValue: 'git@github.com:hugo11032/ruoyi-cloud.git')
         string(name: 'GIT_BRANCH',     defaultValue: '*/master')
         string(name: 'GIT_CRED',       defaultValue: 'github-pvt')
 
@@ -35,7 +35,7 @@ pipeline {
         string(name: 'HARBOR_PROJECT', defaultValue: 'ruoyi-cloud')
         string(name: 'HARBOR_CRED',    defaultValue: 'harbor-passport')
 
-        string(name: 'KUBE_NAMESPACE', defaultValue: 'ruoyi-cloud')
+        string(name: 'KUBE_NAMESPACE', defaultValue: 'ry')
         booleanParam(name: 'DO_DEPLOY', defaultValue: true)
     }
 
